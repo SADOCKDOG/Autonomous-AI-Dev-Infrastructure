@@ -11,12 +11,14 @@ tokens (`ghp_` / `github_pat_` / `gho_`). Every merge requires:
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Literal, Protocol
 
 HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -240,3 +242,100 @@ class GitHubAppMergeExecutor:
             "head_sha": head.get("sha"),
             "state": data.get("state"),
         }
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+class GitHubAppJWTTokenProvider:
+    """Mints short-lived repository-scoped GitHub App installation tokens (ghs_) via RS256 JWT."""
+
+    def __init__(
+        self,
+        *,
+        app_id: int,
+        installation_id: int,
+        private_key_path: Path,
+        api_base_url: str = "https://api.github.com",
+        timeout_seconds: float = 15.0,
+        http_transport: HttpTransport | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ):
+        if not isinstance(app_id, int) or app_id <= 0:
+            raise MergeExecutorConfigError("app_id must be a positive integer")
+        if not isinstance(installation_id, int) or installation_id <= 0:
+            raise MergeExecutorConfigError("installation_id must be a positive integer")
+        key_path = Path(private_key_path)
+        if not key_path.is_file():
+            raise MergeExecutorConfigError("GitHub App private key file does not exist")
+        self.app_id = app_id
+        self.installation_id = installation_id
+        self.private_key_path = key_path
+        self.api_base_url = api_base_url.rstrip("/")
+        self.timeout_seconds = timeout_seconds
+        self.http_transport = http_transport or _default_http_transport
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def _sign_jwt(self) -> str:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+
+        try:
+            private_key = serialization.load_pem_private_key(self.private_key_path.read_bytes(), password=None)
+        except Exception as exc:
+            raise MergeExecutorConfigError("Failed to load GitHub App RSA private key") from exc
+
+        now_ts = int(self.clock().astimezone(timezone.utc).timestamp())
+        header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+        payload = _b64url(
+            json.dumps({"iat": now_ts - 60, "exp": now_ts + 300, "iss": str(self.app_id)}, separators=(",", ":")).encode("utf-8")
+        )
+        signing_input = f"{header}.{payload}".encode("ascii")
+        try:
+            signature = private_key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+        except Exception as exc:
+            raise MergeExecutorConfigError("Failed to sign GitHub App JWT with RSA private key") from exc
+        return f"{header}.{payload}.{_b64url(signature)}"
+
+    def __call__(self, repository: str) -> GitHubAppInstallationToken:
+        if not REPO_RE.fullmatch(repository or ""):
+            raise MergeExecutorConfigError("repository must use owner/repo format")
+        _, repo_name = repository.split("/", 1)
+        jwt_token = self._sign_jwt()
+        url = f"{self.api_base_url}/app/installations/{self.installation_id}/access_tokens"
+        body = json.dumps({"repositories": [repo_name]}, separators=(",", ":")).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {jwt_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+            "User-Agent": "sdogfarm-owner-auth-executor/1.0",
+        }
+        try:
+            status_code, raw = self.http_transport("POST", url, headers, body, self.timeout_seconds)
+        except Exception as exc:
+            raise MergeExecutorConfigError(f"GitHub App token minting transport error: {type(exc).__name__}") from exc
+        if status_code != 201:
+            raise MergeExecutorConfigError(f"GitHub App token minting failed (HTTP {status_code})")
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            token = str(data["token"])
+            expires_raw = str(data["expires_at"])
+            expires_at = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+            permissions = dict(data.get("permissions") or {})
+            repos = frozenset(
+                str(r["full_name"]).lower()
+                for r in (data.get("repositories") or [])
+                if isinstance(r, dict) and r.get("full_name")
+            )
+        except Exception as exc:
+            raise MergeExecutorConfigError("Invalid GitHub App access_tokens response payload") from exc
+        return GitHubAppInstallationToken(
+            token=token,
+            app_id=self.app_id,
+            installation_id=self.installation_id,
+            repositories=repos,
+            permissions=permissions,
+            expires_at=expires_at,
+        )

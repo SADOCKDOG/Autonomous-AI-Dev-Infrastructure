@@ -12,6 +12,7 @@ import pytest
 from software_factory.git.github_pr import PRSnapshot
 from software_factory.git.merge_executor import (
     GitHubAppInstallationToken,
+    GitHubAppJWTTokenProvider,
     GitHubAppMergeExecutor,
     MergeExecutorConfigError,
     MergeOutcome,
@@ -332,3 +333,105 @@ def test_merge_unknown_is_terminal_and_reconciles_via_readonly_inspection(tmp_pa
     assert reconciled["state"] == "CONSUMED"
     assert reconciled["merge_sha"] == MERGE_SHA
     assert any(e["event_type"] == "RECONCILED_CONSUMED" for e in reconciled["events"])
+
+
+def _generate_test_rsa_pem(path: Path) -> Path:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    path.write_bytes(pem)
+    return path
+
+
+def test_jwt_token_provider_mints_scoped_installation_token(tmp_path):
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    pem_path = _generate_test_rsa_pem(tmp_path / "app.pem")
+    captured = {}
+
+    def transport(method, url, headers, body, timeout):
+        captured["method"] = method
+        captured["url"] = url
+        captured["auth"] = headers["Authorization"]
+        captured["body"] = json.loads(body.decode("utf-8"))
+        return 201, json.dumps({
+            "token": "ghs_minted_scoped_token",
+            "expires_at": (now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "permissions": {"contents": "write", "pull_requests": "write", "checks": "read", "metadata": "read"},
+            "repositories": [{"full_name": REPO}],
+        }).encode("utf-8")
+
+    provider = GitHubAppJWTTokenProvider(
+        app_id=6285631,
+        installation_id=194538030,
+        private_key_path=pem_path,
+        http_transport=transport,
+        clock=lambda: now,
+    )
+    token_info = provider(REPO)
+    assert captured["method"] == "POST"
+    assert captured["url"] == "https://api.github.com/app/installations/194538030/access_tokens"
+    assert captured["auth"].startswith("Bearer ")
+    assert len(captured["auth"].split(" ", 1)[1].split(".")) == 3
+    assert captured["body"] == {"repositories": ["LIVESTOCK-MANAGER"]}
+    assert token_info.token == "ghs_minted_scoped_token"
+    assert token_info.app_id == 6285631
+    assert token_info.installation_id == 194538030
+    assert REPO.lower() in token_info.repositories
+
+
+def test_jwt_token_provider_fails_closed_on_missing_key_or_http_error(tmp_path):
+    with pytest.raises(MergeExecutorConfigError, match="does not exist"):
+        GitHubAppJWTTokenProvider(app_id=6285631, installation_id=194538030, private_key_path=tmp_path / "missing.pem")
+
+    pem_path = _generate_test_rsa_pem(tmp_path / "app.pem")
+    provider = GitHubAppJWTTokenProvider(
+        app_id=6285631,
+        installation_id=194538030,
+        private_key_path=pem_path,
+        http_transport=lambda *args: (401, b'{"message":"Bad credentials"}'),
+    )
+    with pytest.raises(MergeExecutorConfigError, match="HTTP 401"):
+        provider(REPO)
+
+
+def test_api_build_merge_executor_wiring_and_fail_closed_guards(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    from software_factory.api import owner_authorization as api_mod
+
+    # 1. Completely unconfigured -> returns None (keeps /execute fail-closed 503)
+    monkeypatch.setattr(api_mod.settings, "owner_auth_github_app_id", None)
+    monkeypatch.setattr(api_mod.settings, "owner_auth_github_installation_id", None)
+    monkeypatch.setattr(api_mod.settings, "owner_auth_github_private_key_path", None)
+    assert api_mod._build_merge_executor({REPO.lower()}) is None
+
+    # 2. Partially configured -> raises 503 fail-closed
+    monkeypatch.setattr(api_mod.settings, "owner_auth_github_app_id", 6285631)
+    with pytest.raises(HTTPException) as exc_partial:
+        api_mod._build_merge_executor({REPO.lower()})
+    assert exc_partial.value.status_code == 503
+
+    # 3. Private key inside repository base_dir -> raises 503 fail-closed
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    inside_key = _generate_test_rsa_pem(repo_root / "leaked.pem")
+    monkeypatch.setattr(api_mod.settings, "base_dir", repo_root)
+    monkeypatch.setattr(api_mod.settings, "owner_auth_github_installation_id", 194538030)
+    monkeypatch.setattr(api_mod.settings, "owner_auth_github_private_key_path", inside_key)
+    with pytest.raises(HTTPException) as exc_inside:
+        api_mod._build_merge_executor({REPO.lower()})
+    assert exc_inside.value.status_code == 503
+    assert "outside the Factory repository" in exc_inside.value.detail
+
+    # 4. Valid external key -> returns configured GitHubAppMergeExecutor
+    external_key = _generate_test_rsa_pem(tmp_path / "external.pem")
+    monkeypatch.setattr(api_mod.settings, "owner_auth_github_private_key_path", external_key)
+    executor = api_mod._build_merge_executor({REPO.lower()})
+    assert isinstance(executor, GitHubAppMergeExecutor)
+    assert executor.expected_app_id == 6285631
+    assert isinstance(executor.token_provider, GitHubAppJWTTokenProvider)

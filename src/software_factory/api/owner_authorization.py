@@ -9,6 +9,11 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from software_factory.git.github_pr import GitHubPRClient, GitHubIntegrationError
+from software_factory.git.merge_executor import (
+    GitHubAppJWTTokenProvider,
+    GitHubAppMergeExecutor,
+    MergeExecutorConfigError,
+)
 from software_factory.orchestration.owner_authorization import OwnerAuthorizationService, OwnerAuthorizationServiceError
 from software_factory.security.owner_authorization import (
     OpenSSHOwnerSignatureVerifier,
@@ -29,6 +34,42 @@ class PrepareRequest(BaseModel):
     allowed_files: list[str] = Field(min_length=1, max_length=500)
     allow_agent_execution: bool = False
     task_id: str | None = Field(default=None, max_length=100)
+
+
+def _build_merge_executor(repositories: set[str]) -> GitHubAppMergeExecutor | None:
+    app_id = settings.owner_auth_github_app_id
+    installation_id = settings.owner_auth_github_installation_id
+    key_path = settings.owner_auth_github_private_key_path
+    configured = [app_id is not None, installation_id is not None, key_path is not None]
+    if not any(configured):
+        return None
+    if not all(configured):
+        raise HTTPException(
+            status_code=503,
+            detail="GitHub App MergeExecutor is partially configured; set OWNER_AUTH_GITHUB_APP_ID, OWNER_AUTH_GITHUB_INSTALLATION_ID and OWNER_AUTH_GITHUB_PRIVATE_KEY_PATH.",
+        )
+    resolved_key = Path(key_path).resolve()
+    try:
+        resolved_key.relative_to(settings.base_dir.resolve())
+        raise HTTPException(
+            status_code=503,
+            detail="GitHub App private key must reside outside the Factory repository.",
+        )
+    except ValueError:
+        pass
+    try:
+        provider = GitHubAppJWTTokenProvider(
+            app_id=int(app_id),
+            installation_id=int(installation_id),
+            private_key_path=resolved_key,
+        )
+        return GitHubAppMergeExecutor(
+            expected_app_id=int(app_id),
+            allowed_repositories=repositories,
+            token_provider=provider,
+        )
+    except MergeExecutorConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 def _service() -> OwnerAuthorizationService:
@@ -81,6 +122,7 @@ def _service() -> OwnerAuthorizationService:
         raise HTTPException(status_code=503, detail="Owner signer identity/key fingerprint are not configured.")
     if settings.owner_auth_check_app_id is None:
         raise HTTPException(status_code=503, detail="Trusted GitHub App ID for the owner authorization check is not configured.")
+    merge_executor = _build_merge_executor(repositories)
     return OwnerAuthorizationService(
         github=GitHubPRClient(
             owner_authorization_check=settings.owner_auth_check_name,
@@ -92,6 +134,7 @@ def _service() -> OwnerAuthorizationService:
         required_check_contexts=required_contexts,
         required_check_app_ids=check_app_ids,
         required_check_groups=check_groups,
+        merge_executor=merge_executor,
     )
 
 

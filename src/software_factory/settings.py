@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     owner_auth_required_check_contexts: str = Field(default="", alias="OWNER_AUTH_REQUIRED_CHECK_CONTEXTS")
     owner_auth_required_check_app_ids_json: str = Field(default="{}", alias="OWNER_AUTH_REQUIRED_CHECK_APP_IDS_JSON")
     owner_auth_check_groups_json: str = Field(default="{}", alias="OWNER_AUTH_CHECK_GROUPS_JSON")
+    owner_auth_github_app_id: int | None = Field(default=None, alias="OWNER_AUTH_GITHUB_APP_ID")
+    owner_auth_github_installation_id: int | None = Field(default=None, alias="OWNER_AUTH_GITHUB_INSTALLATION_ID")
+    owner_auth_github_private_key_path: Path | None = Field(default=None, alias="OWNER_AUTH_GITHUB_PRIVATE_KEY_PATH")
 
     # Azure AI Foundry
     azure_ai_endpoint: str | None = Field(default=None, alias="AZURE_AI_ENDPOINT")
