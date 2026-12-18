@@ -236,9 +236,9 @@ def test_expired_authorization_is_rejected_at_authorize():
         authorize(service, payload)
 
 
-def test_service_has_no_merge_capability():
+def test_service_has_no_merge_capability_by_default():
     service = make_service()
-    assert not hasattr(service, "execute_merge")
+    assert service.merge_executor is None
     assert not hasattr(service.github, "merge_sha_preconditioned")
     assert not hasattr(service.github, "merge_ready")
 
@@ -334,7 +334,7 @@ def test_execution_intent_cannot_execute_merge():
     intent = service.prepare_execution(auth["authorization_id"])
     assert intent.authorization_id == auth["authorization_id"]
     assert service.get_status(auth["authorization_id"])["state"] == "ACTIVE"
-    assert not hasattr(service, "execute_merge")
+    assert service.merge_executor is None
 
 
 def test_clock_skew_future_payload_is_rejected():

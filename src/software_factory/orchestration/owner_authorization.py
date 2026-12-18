@@ -14,6 +14,12 @@ from typing import Callable
 from uuid import uuid4
 
 from software_factory.git.github_pr import GitHubPRClient, PRSnapshot
+from software_factory.git.merge_executor import (
+    HEX40_RE,
+    MergeExecutor,
+    MergeExecutorConfigError,
+    MergeOutcome,
+)
 from software_factory.persistence.database import (
     OWNER_AUTH_SCHEMA_VERSION,
     get_db,
@@ -22,6 +28,7 @@ from software_factory.persistence.database import (
 )
 from software_factory.security.owner_authorization import (
     OWNER_AUTH_NAMESPACE,
+    OWNER_EXECUTE_NAMESPACE,
     OWNER_REVOKE_NAMESPACE,
     OwnerAuthorizationError as PayloadError,
     OwnerAuthorizationPayload,
@@ -29,6 +36,7 @@ from software_factory.security.owner_authorization import (
     OwnerRevocationPayload,
     SignatureVerifier,
     SignedOwnerAuthorization,
+    SignedOwnerExecution,
     SignedOwnerRevocation,
     canonical_payload,
     validate_payload_time,
@@ -58,9 +66,11 @@ class OwnerAuthorizationService:
         required_check_app_ids: dict[str, int] | None = None,
         required_check_groups: dict[str, list[str]] | None = None,
         clock: Callable[[], datetime] | None = None,
+        merge_executor: MergeExecutor | None = None,
     ):
         self.github = github
         self.verifier = verifier
+        self.merge_executor = merge_executor
         configured = {
             repo.strip().lower()
             for repo in settings.owner_auth_repositories.split(",")
@@ -420,6 +430,241 @@ class OwnerAuthorizationService:
             issued_at=now,
             nonce=secrets.token_urlsafe(32),
         )
+
+    def execute_merge(self, signed: SignedOwnerExecution, *, merge_method: str = "squash") -> dict:
+        """Atomically claim an ACTIVE authorization and execute remote merge via MergeExecutor.
+
+        Fail-closed guarantees:
+        - If no MergeExecutor is configured, rejects without consuming the authorization.
+        - Requires a fresh second FIDO signature under OWNER_EXECUTE_NAMESPACE (<= 120s).
+        - Re-validates live PR snapshot (HEAD SHA, base SHA, diff digest, checks) before merge.
+        - Claims ACTIVE -> IN_PROGRESS atomically via BEGIN IMMEDIATE + nonce uniqueness.
+        - Maps remote outcome deterministically to CONSUMED (with merge_sha), FAILED, or
+          terminal MERGE_UNKNOWN (never retried with the same authorization).
+        """
+        self._require_enabled()
+        self._require_migrated()
+        if self.merge_executor is None:
+            raise OwnerAuthorizationServiceError("MergeExecutor no configurado; ejecución de merge bloqueada (fail-closed)")
+
+        payload = signed.payload
+        self._require_repository(payload.repository)
+        if payload.decision != "EXECUTE_MERGE":
+            raise OwnerAuthorizationServiceError("La decisión de ejecución debe ser EXECUTE_MERGE")
+        if (
+            payload.signer_identity != self.owner_signer_identity
+            or payload.key_id != self.owner_signer_key_id
+            or payload.github_login.lower() != self.owner_github_login.lower()
+        ):
+            raise OwnerAuthorizationServiceError("La ejecución no está firmada por la clave activa del propietario")
+        if not self.github.verify_app_installation_admin(payload.repository, payload.github_login):
+            raise OwnerAuthorizationServiceError("El signer ya no tiene permisos admin para ejecutar el merge")
+        age = (self.clock() - payload.issued_at).total_seconds()
+        if age < -30 or age > 120:
+            raise OwnerAuthorizationServiceError("La firma de ejecución debe haberse emitido en los últimos 120 segundos")
+        if not self.verifier.verify(
+            payload.signer_identity,
+            payload.key_id,
+            canonical_payload(payload),
+            signed.signature,
+            OWNER_EXECUTE_NAMESPACE,
+        ):
+            raise OwnerAuthorizationServiceError("Firma FIDO de ejecución inválida")
+
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT * FROM owner_authorizations WHERE authorization_id=?",
+                (payload.authorization_id,),
+            ).fetchone()
+        if not row:
+            raise OwnerAuthorizationServiceError("Autorización desconocida")
+        if row["state"] != "ACTIVE":
+            raise OwnerAuthorizationServiceError(f"La autorización no está activa (estado: {row['state']})")
+
+        authorization = OwnerAuthorizationPayload.model_validate_json(row["payload_json"])
+        if authorization.scope.allow_agent_execution:
+            raise OwnerAuthorizationServiceError("La autorización delega ejecución al agente y no admite ejecución owner directa")
+        if (
+            row["repository"].lower() != payload.repository.lower()
+            or row["pr_number"] != payload.pr_number
+            or row["head_sha"] != payload.head_sha
+            or row["signer_identity"] != payload.signer_identity
+            or row["github_login"].lower() != payload.github_login.lower()
+            or row["key_id"] != payload.key_id
+        ):
+            raise OwnerAuthorizationServiceError("La firma de ejecución no coincide con la autorización registrada")
+
+        try:
+            validate_payload_time(authorization, self.clock())
+        except PayloadError as exc:
+            self._transition_state(payload.authorization_id, "EXPIRED", "EXPIRED", payload.signer_identity, {})
+            raise OwnerAuthorizationServiceError("Autorización caducada") from exc
+
+        # Re-validate live PR snapshot before claiming IN_PROGRESS
+        snapshot = self.github.inspect(authorization.repository, authorization.pr_number)
+        try:
+            self._check_snapshot(snapshot, authorization, include_owner_check=True)
+        except OwnerAuthorizationServiceError:
+            if (
+                snapshot.head_sha != authorization.head_sha
+                or snapshot.base_sha != authorization.base_sha
+                or snapshot.diff_sha256 != row["diff_sha256"]
+            ):
+                self._transition_state(
+                    payload.authorization_id,
+                    "INVALIDATED",
+                    "INVALIDATED",
+                    "verifier",
+                    {"observed_head_sha": snapshot.head_sha, "authorized_head_sha": authorization.head_sha},
+                )
+            raise
+
+        # Atomic single-use claim: ACTIVE -> IN_PROGRESS + nonce insert
+        with get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing_nonce = conn.execute(
+                "SELECT nonce FROM owner_authorization_nonces WHERE nonce=?",
+                (payload.nonce,),
+            ).fetchone()
+            if existing_nonce:
+                raise OwnerAuthorizationServiceError("Nonce de ejecución ya consumido (replay)")
+            live_row = conn.execute(
+                "SELECT state, expires_at FROM owner_authorizations WHERE authorization_id=?",
+                (payload.authorization_id,),
+            ).fetchone()
+            if not live_row or live_row["state"] != "ACTIVE":
+                raise OwnerAuthorizationServiceError("La autorización ya fue reclamada o no está activa")
+            if datetime.fromisoformat(live_row["expires_at"]) <= self.clock():
+                conn.execute(
+                    "UPDATE owner_authorizations SET state='EXPIRED' WHERE authorization_id=? AND state='ACTIVE'",
+                    (payload.authorization_id,),
+                )
+                self._append_event(conn, payload.authorization_id, "EXPIRED", "verifier", {"reason": "expired before claim"})
+                raise OwnerAuthorizationServiceError("Autorización caducada")
+            updated = conn.execute(
+                "UPDATE owner_authorizations SET state='IN_PROGRESS' WHERE authorization_id=? AND state='ACTIVE'",
+                (payload.authorization_id,),
+            ).rowcount
+            if updated != 1:
+                raise OwnerAuthorizationServiceError("No se pudo reclamar atómicamente la autorización")
+            conn.execute(
+                "INSERT INTO owner_authorization_nonces (nonce, authorization_id, purpose) VALUES (?, ?, 'EXECUTE')",
+                (payload.nonce, payload.authorization_id),
+            )
+            self._append_event(conn, payload.authorization_id, "EXECUTION_STARTED", payload.signer_identity, {
+                "execution_id": payload.execution_id,
+                "head_sha": payload.head_sha,
+                "merge_method": merge_method,
+            })
+
+        # Execute remote merge outside SQLite write lock
+        try:
+            outcome = self.merge_executor.merge_pull_request(
+                authorization.repository,
+                authorization.pr_number,
+                authorization.head_sha,
+                merge_method=merge_method,
+            )
+        except MergeExecutorConfigError as exc:
+            outcome = MergeOutcome(status="FAILED", merge_sha=None, http_status=None, detail=str(exc))
+        except Exception as exc:
+            outcome = MergeOutcome(
+                status="MERGE_UNKNOWN",
+                merge_sha=None,
+                http_status=None,
+                detail=f"Excepción inesperada en MergeExecutor: {type(exc).__name__}",
+            )
+
+        with get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if outcome.status == "MERGED" and outcome.merge_sha and HEX40_RE.fullmatch(outcome.merge_sha):
+                conn.execute(
+                    "UPDATE owner_authorizations SET state='CONSUMED', merge_sha=? WHERE authorization_id=? AND state='IN_PROGRESS'",
+                    (outcome.merge_sha, payload.authorization_id),
+                )
+                self._append_event(conn, payload.authorization_id, "MERGED", payload.signer_identity, {
+                    "execution_id": payload.execution_id,
+                    "merge_sha": outcome.merge_sha,
+                    "http_status": outcome.http_status,
+                })
+            elif outcome.status == "FAILED":
+                conn.execute(
+                    "UPDATE owner_authorizations SET state='FAILED' WHERE authorization_id=? AND state='IN_PROGRESS'",
+                    (payload.authorization_id,),
+                )
+                self._append_event(conn, payload.authorization_id, "MERGE_FAILED", payload.signer_identity, {
+                    "execution_id": payload.execution_id,
+                    "http_status": outcome.http_status,
+                    "detail": outcome.detail,
+                })
+            else:
+                conn.execute(
+                    "UPDATE owner_authorizations SET state='MERGE_UNKNOWN' WHERE authorization_id=? AND state='IN_PROGRESS'",
+                    (payload.authorization_id,),
+                )
+                self._append_event(conn, payload.authorization_id, "MERGE_UNKNOWN", "executor", {
+                    "execution_id": payload.execution_id,
+                    "http_status": outcome.http_status,
+                    "detail": outcome.detail,
+                })
+        return self.get_status(payload.authorization_id)
+
+    def reconcile_merge_unknown(self, authorization_id: str, *, actor: str) -> dict:
+        """Human-triggered reconciliation for a terminal MERGE_UNKNOWN authorization.
+
+        Performs a read-only inspection of GitHub PR state and records the verified
+        resolution (CONSUMED with merge_sha if merged, or FAILED if not merged).
+        Never retries the merge.
+        """
+        self._require_enabled()
+        self._require_migrated()
+        if self.merge_executor is None:
+            raise OwnerAuthorizationServiceError("MergeExecutor no configurado para reconciliación")
+        if not actor or not actor.strip():
+            raise OwnerAuthorizationServiceError("actor humano requerido para reconciliar MERGE_UNKNOWN")
+
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT repository, pr_number, state FROM owner_authorizations WHERE authorization_id=?",
+                (authorization_id,),
+            ).fetchone()
+        if not row:
+            raise OwnerAuthorizationServiceError("Autorización no encontrada")
+        if row["state"] != "MERGE_UNKNOWN":
+            raise OwnerAuthorizationServiceError(f"Solo se reconcilia MERGE_UNKNOWN (estado actual: {row['state']})")
+
+        live = self.merge_executor.inspect_merge_state(row["repository"], int(row["pr_number"]))
+        merged = bool(live.get("merged"))
+        merge_sha = live.get("merge_commit_sha")
+
+        with get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT state FROM owner_authorizations WHERE authorization_id=?",
+                (authorization_id,),
+            ).fetchone()
+            if not current or current["state"] != "MERGE_UNKNOWN":
+                raise OwnerAuthorizationServiceError("El estado cambió durante la reconciliación")
+            if merged and isinstance(merge_sha, str) and HEX40_RE.fullmatch(merge_sha):
+                conn.execute(
+                    "UPDATE owner_authorizations SET state='CONSUMED', merge_sha=? WHERE authorization_id=? AND state='MERGE_UNKNOWN'",
+                    (merge_sha, authorization_id),
+                )
+                self._append_event(conn, authorization_id, "RECONCILED_CONSUMED", actor.strip(), {
+                    "merge_sha": merge_sha,
+                    "remote_state": live.get("state"),
+                })
+            else:
+                conn.execute(
+                    "UPDATE owner_authorizations SET state='FAILED' WHERE authorization_id=? AND state='MERGE_UNKNOWN'",
+                    (authorization_id,),
+                )
+                self._append_event(conn, authorization_id, "RECONCILED_FAILED", actor.strip(), {
+                    "merged": merged,
+                    "remote_state": live.get("state"),
+                    "head_sha": live.get("head_sha"),
+                })
+        return self.get_status(authorization_id)
 
     def _transition_state(self, authorization_id: str, state: str, event: str, actor: str, details: dict) -> None:
         with get_db() as conn:
