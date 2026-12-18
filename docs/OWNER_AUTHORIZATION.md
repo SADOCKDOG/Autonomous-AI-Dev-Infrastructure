@@ -42,3 +42,10 @@ Un workflow confiable de GitHub que emita el check `Owner authorization` y un `M
 - Se mantiene la distinción estricta entre: **diseño aprobado**, **implementación local existente**, **pruebas ejecutadas**, **validaciones pendientes**, **capacidades no disponibles en producción** y **decisiones que requieren autorización posterior**.
 - No se presentó como implementado ni validado aquello que solo existió como diseño, código local o propuesta.
 - No se incluyeron secretos, tokens ni datos sensibles.
+
+
+## Evolución v2 (2026-12-18 · ADR-0006)
+
+- **Ejecutor aislado implementado (PR #8):** `src/software_factory/git/merge_executor.py` (`GitHubAppMergeExecutor`), `OwnerAuthorizationService.execute_merge()` y `reconcile_merge_unknown()` integrados en `main` en modo fail-closed (`OWNER_AUTH_ENABLED=false` y `merge_executor=None` por defecto).
+- **Consola única:** `desktop_console/` se retira de este repositorio; toda la interfaz de consola reside exclusivamente en `SADOCKDOG/Console-AI-Dev-Infrastructure` (con CI activa en GitHub Actions).
+- **Frontera remota y 3 niveles de riesgo:** véase [ADR-0006](decisions/ADR/ADR-0006-frontera-remota-y-gobernanza-por-riesgo.md). La trazabilidad autoritativa AI-GRC pasa a GitHub + `Autonomous-Doc-Compliance/evidence/`; el SQLite local queda como estado de desarrollo/simulación.

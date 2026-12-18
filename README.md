@@ -71,12 +71,9 @@ Autonomous-AI-Dev-Infrastructure/
 ├── README.md
 ├── ARCHITECTURE.md
 ├── SECURITY.md
-├── run_console.bat
 ├── pyproject.toml
 ├── .gitignore
 ├── .env.example
-├── desktop_console/
-│   └── app.py
 ├── config/
 │   ├── models.example.yaml
 │   ├── agents.yaml
@@ -235,9 +232,9 @@ Este piloto establece e implementa de manera estricta una funcion de **Gobierno,
 ## 8. Consola de Gestion Integral de Escritorio para Windows
 
 La infraestructura cuenta con un repositorio y aplicacion de escritorio nativa dedicada para Windows 11 disenada para la monitorizacion y control centralizado:
-- **Repositorio Dedicado en GitHub:** [Console-AI-Dev-Infrastructure](https://github.com/SADOCKDOG/Console-AI-Dev-Infrastructure)
+- **Repositorio Único Oficial en GitHub:** [Console-AI-Dev-Infrastructure](https://github.com/SADOCKDOG/Console-AI-Dev-Infrastructure) *(la antigua copia `desktop_console/` fue retirada en [ADR-0006](docs/decisions/ADR/ADR-0006-frontera-remota-y-gobernanza-por-riesgo.md) para evitar duplicación)*.
 - **Repositorio Local:** `C:\Users\yo\repo\AutonomousDevConsole`
-- **Lanzador Rapido:** Doble clic sobre [run_console.bat](run_console.bat) o ejecucion via `python desktop_console\app.py`.
+- **Lanzador Rapido:** Ejecutar `run_console.bat` o `python main.py` desde `Console-AI-Dev-Infrastructure`.
 - **Modulo 1 (Servicios y Salud):** Monitorizacion y telemetria en vivo de FCC Server (8082), Backend FastAPI (8000), SQLite WAL, Microsoft Foundry Sdog Farm y motor de Sandbox.
 - **Modulo 2 (Proyectos y Kanban):** Visualizacion interactiva del ciclo de vida de tareas, creacion de nuevas historias tecnicas, expediente arquitectonico y barrera de aprobacion humana (`ApprovalManager`).
 - **Modulo 3 (Code Sessions y Agentes):** Acceso directo a FCC Code Sessions Web (`:8082/admin/code`), lanzador de Claude Code CLI (`launch_fcc_client.bat`), e inferencia interactiva multirrol con modelos gratuitos (`kilo/kilo-auto/free`, `kilo/openrouter/free`, `open_router/openrouter/free`) y comerciales con registro forense.
