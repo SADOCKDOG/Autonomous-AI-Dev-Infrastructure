@@ -1,5 +1,6 @@
 """Configuración de fixtures para pruebas de pytest."""
 
+import gc
 import os
 import tempfile
 import pytest
@@ -13,11 +14,12 @@ from software_factory.api.main import app
 @pytest.fixture(autouse=True)
 def test_db_setup(monkeypatch):
     """Crea una base de datos SQLite aislada en un directorio temporal para cada test."""
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         test_db_path = Path(tmpdir) / "test_factory.db"
         monkeypatch.setattr(settings, "database_url", f"sqlite:///{test_db_path}")
         init_db(test_db_path)
         yield test_db_path
+        gc.collect()
 
 
 @pytest.fixture
