@@ -13,6 +13,7 @@ from software_factory.orchestration.owner_authorization import OwnerAuthorizatio
 from software_factory.security.owner_authorization import (
     OpenSSHOwnerSignatureVerifier,
     SignedOwnerAuthorization,
+    SignedOwnerExecution,
     SignedOwnerRevocation,
 )
 from software_factory.settings import settings
@@ -192,5 +193,42 @@ def revoke_owner_authorization(authorization_id: str, signed: SignedOwnerRevocat
         raise HTTPException(status_code=422, detail="Path authorization_id differs from signed payload.")
     try:
         return _service().revoke(signed)
+    except (GitHubIntegrationError, OwnerAuthorizationServiceError) as exc:
+        raise _translate(exc) from exc
+
+
+class ExecuteMergeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    signed: SignedOwnerExecution
+    merge_method: str = Field(default="squash", pattern=r"^(merge|squash|rebase)$")
+
+
+class ReconcileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    actor: str = Field(min_length=2, max_length=120)
+
+
+@router.post("/{authorization_id}/execute")
+def execute_owner_authorization(authorization_id: str, request: ExecuteMergeRequest) -> dict:
+    """Execute a signed merge via configured MergeExecutor (fail-closed 503 if unconfigured)."""
+    if request.signed.payload.authorization_id != authorization_id:
+        raise HTTPException(status_code=422, detail="Path authorization_id differs from signed payload.")
+    service = _service()
+    if service.merge_executor is None:
+        raise HTTPException(status_code=503, detail="MergeExecutor is not configured (fail-closed).")
+    try:
+        return service.execute_merge(request.signed, merge_method=request.merge_method)
+    except (GitHubIntegrationError, OwnerAuthorizationServiceError) as exc:
+        raise _translate(exc) from exc
+
+
+@router.post("/{authorization_id}/reconcile")
+def reconcile_owner_authorization(authorization_id: str, request: ReconcileRequest) -> dict:
+    """Human reconciliation of a terminal MERGE_UNKNOWN authorization (read-only GitHub check)."""
+    service = _service()
+    if service.merge_executor is None:
+        raise HTTPException(status_code=503, detail="MergeExecutor is not configured for reconciliation (fail-closed).")
+    try:
+        return service.reconcile_merge_unknown(authorization_id, actor=request.actor)
     except (GitHubIntegrationError, OwnerAuthorizationServiceError) as exc:
         raise _translate(exc) from exc
